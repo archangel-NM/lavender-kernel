@@ -1,0 +1,887 @@
+diff --git a/drivers/video/fbdev/msm/Kconfig b/drivers/video/fbdev/msm/Kconfig
+index d60be08a3..9c933ca9f 100644
+--- a/drivers/video/fbdev/msm/Kconfig
++++ b/drivers/video/fbdev/msm/Kconfig
+@@ -170,4 +170,13 @@ config FB_MSM_MDSS_FRC_DEBUG
+ 	statistics and check whether its output pattern matches expected
+ 	cadence.
+ 
++config FB_MSM_MDSS_KCAL_CTRL
++	depends on FB_MSM_MDSS
++	bool "MDSS KCAL colour control"
++	help
++	  Enable the classic kcal_ctrl sysfs interface for MDSS MDP
++	  post-processing colour control.  The interface starts disabled
++	  with neutral values and only programs PCC/PA after userspace
++	  explicitly enables it.
++
+ endif
+diff --git a/drivers/video/fbdev/msm/Makefile b/drivers/video/fbdev/msm/Makefile
+index 50bda4234..66114c21b 100644
+--- a/drivers/video/fbdev/msm/Makefile
++++ b/drivers/video/fbdev/msm/Makefile
+@@ -73,3 +73,4 @@ obj-$(CONFIG_FB_MSM_MDSS) += mdss_fb.o mdss_util.o
+ obj-$(CONFIG_COMPAT) += mdss_compat_utils.o
+ 
+ obj-$(CONFIG_FB_MSM_MDSS) += mdss_livedisplay.o
++obj-$(CONFIG_FB_MSM_MDSS_KCAL_CTRL) += mdss_mdp_kcal_ctrl.o
+diff --git a/drivers/video/fbdev/msm/mdss_mdp.h b/drivers/video/fbdev/msm/mdss_mdp.h
+index eb7a2dd30..5eb2fe700 100644
+--- a/drivers/video/fbdev/msm/mdss_mdp.h
++++ b/drivers/video/fbdev/msm/mdss_mdp.h
+@@ -1845,6 +1845,12 @@ int mdss_mdp_pa_v2_config(struct msm_fb_data_type *mfd,
+ 			struct mdp_pa_v2_cfg_data *config, u32 *copyback);
+ int mdss_mdp_pcc_config(struct msm_fb_data_type *mfd,
+ 			struct mdp_pcc_cfg_data *cfg_ptr, u32 *copyback);
++#ifdef CONFIG_FB_MSM_MDSS_KCAL_CTRL
++int mdss_mdp_pa_v2_config_kernel(struct msm_fb_data_type *mfd,
++			struct mdp_pa_v2_cfg_data *config, u32 *copyback);
++int mdss_mdp_pcc_config_kernel(struct msm_fb_data_type *mfd,
++			struct mdp_pcc_cfg_data *cfg_ptr, u32 *copyback);
++#endif
+ int mdss_mdp_igc_lut_config(struct msm_fb_data_type *mfd,
+ 			struct mdp_igc_lut_data *config, u32 *copyback,
+ 				u32 copy_from_kernel);
+diff --git a/drivers/video/fbdev/msm/mdss_mdp_kcal_ctrl.c b/drivers/video/fbdev/msm/mdss_mdp_kcal_ctrl.c
+new file mode 100644
+index 000000000..264a05cf1
+--- /dev/null
++++ b/drivers/video/fbdev/msm/mdss_mdp_kcal_ctrl.c
+@@ -0,0 +1,564 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Copyright (c) 2011-2013, The Linux Foundation. All rights reserved.
++ * Copyright (c) 2013, LGE Inc. All rights reserved
++ * Copyright (c) 2014 savoca <adeddo27@gmail.com>
++ * Copyright (c) 2014 Paul Reioux <reioux@gmail.com>
++ * Copyright (c) 2016 Pal Zoltan Illes <palilles@gmail.com>
++ *
++ * This software is licensed under the terms of the GNU General Public
++ * License version 2, as published by the Free Software Foundation, and
++ * may be copied, distributed, and modified under those terms.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * Archangel adaptation for lavender/SDM660:
++ * - Based on the MDSS MDP v1.7 KCAL interface carried by the Mystic
++ *   SDM660 4.19 and alanndz lavender kernels.
++ * - Starts disabled with neutral values and does not program PCC/PA at
++ *   probe time, so the ROM/vendor colour state is left alone until the
++ *   user explicitly enables KCAL.
++ * - Uses explicit kernel-payload PP cache helpers instead of relying on
++ *   a failed copy_from_user() followed by memcpy().
++ * - Does not program IGC.  The historical donor disabled IGC updates;
++ *   kcal_invert is kept only as a compatibility node and reports that
++ *   inversion is unsupported instead of silently pretending to work.
++ */
++
++#include <linux/device.h>
++#include <linux/init.h>
++#include <linux/kernel.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/platform_device.h>
++#include <linux/slab.h>
++#include <linux/string.h>
++
++#include "mdss_mdp.h"
++
++#define KCAL_DEF_PCC		256
++#define KCAL_DEF_PA		255
++#define KCAL_DEF_MINIMUM	35
++#define KCAL_PCC_ADJ		0x80
++
++struct kcal_lut_data {
++	struct mutex lock; /* serialises state and PP updates */
++	int red;
++	int green;
++	int blue;
++	int minimum;
++	int enable;
++	int sat;
++	int hue;
++	int val;
++	int cont;
++	bool pa_applied;
++};
++
++static struct mdss_mdp_ctl *mdss_mdp_kcal_find_fb0_ctl(void)
++{
++	struct mdss_data_type *mdata = mdss_mdp_get_mdata();
++	struct mdss_mdp_ctl *ctl;
++	int i;
++
++	if (!mdata || !mdata->ctl_off || mdata->nctl <= 0)
++		return NULL;
++
++	for (i = 0; i < mdata->nctl; i++) {
++		ctl = mdata->ctl_off + i;
++		if (ctl->mfd && ctl->mfd->index == 0)
++			return ctl;
++	}
++
++	return NULL;
++}
++
++static int mdss_mdp_kcal_commit(struct mdss_mdp_ctl *ctl)
++{
++	int ret;
++
++	if (!mdss_mdp_ctl_is_power_on(ctl))
++		return 0;
++
++	ret = mdss_mdp_pp_setup(ctl);
++	/*
++	 * The panel can turn off between the power check and pp_setup().
++	 * In that case the cached PP config stays dirty and is programmed
++	 * by the normal resume/commit path.
++	 */
++	if (ret == -EPERM)
++		return 0;
++
++	return ret;
++}
++
++static bool mdss_mdp_kcal_pa_is_neutral(const struct kcal_lut_data *lut)
++{
++	return lut->hue == 0 && lut->sat == KCAL_DEF_PA &&
++		lut->val == KCAL_DEF_PA && lut->cont == KCAL_DEF_PA;
++}
++
++static int mdss_mdp_kcal_update_pcc(struct mdss_mdp_ctl *ctl,
++				    const struct kcal_lut_data *lut)
++{
++	struct mdp_pcc_data_v1_7 payload;
++	struct mdp_pcc_cfg_data config;
++	u32 copyback = 0;
++	int red = max(lut->red, lut->minimum);
++	int green = max(lut->green, lut->minimum);
++	int blue = max(lut->blue, lut->minimum);
++
++	memset(&payload, 0, sizeof(payload));
++	memset(&config, 0, sizeof(config));
++
++	payload.r.r = red * KCAL_PCC_ADJ;
++	payload.g.g = green * KCAL_PCC_ADJ;
++	payload.b.b = blue * KCAL_PCC_ADJ;
++
++	config.version = mdp_pcc_v1_7;
++	config.block = MDP_LOGICAL_BLOCK_DISP_0;
++	config.ops = MDP_PP_OPS_WRITE |
++		(lut->enable ? MDP_PP_OPS_ENABLE : MDP_PP_OPS_DISABLE);
++	config.r.r = payload.r.r;
++	config.g.g = payload.g.g;
++	config.b.b = payload.b.b;
++	config.cfg_payload = &payload;
++
++	return mdss_mdp_pcc_config_kernel(ctl->mfd, &config, &copyback);
++}
++
++static int mdss_mdp_kcal_update_pa(struct mdss_mdp_ctl *ctl,
++				   const struct kcal_lut_data *lut)
++{
++	struct mdp_pa_data_v1_7 payload;
++	struct mdp_pa_v2_cfg_data config;
++	u32 copyback = 0;
++	u32 flags;
++
++	memset(&payload, 0, sizeof(payload));
++	memset(&config, 0, sizeof(config));
++
++	flags = MDP_PP_OPS_WRITE |
++		(lut->enable ? MDP_PP_OPS_ENABLE : MDP_PP_OPS_DISABLE);
++	flags |= MDP_PP_PA_HUE_ENABLE | MDP_PP_PA_HUE_MASK;
++	flags |= MDP_PP_PA_SAT_ENABLE | MDP_PP_PA_SAT_MASK;
++	flags |= MDP_PP_PA_VAL_ENABLE | MDP_PP_PA_VAL_MASK;
++	flags |= MDP_PP_PA_CONT_ENABLE | MDP_PP_PA_CONT_MASK;
++
++	payload.mode = flags;
++	payload.global_hue_adj = lut->hue;
++	payload.global_sat_adj = lut->sat;
++	payload.global_val_adj = lut->val;
++	payload.global_cont_adj = lut->cont;
++
++	config.version = mdp_pa_v1_7;
++	config.block = MDP_LOGICAL_BLOCK_DISP_0;
++	config.flags = flags;
++	config.pa_v2_data.flags = flags;
++	config.pa_v2_data.global_hue_adj = lut->hue;
++	config.pa_v2_data.global_sat_adj = lut->sat;
++	config.pa_v2_data.global_val_adj = lut->val;
++	config.pa_v2_data.global_cont_adj = lut->cont;
++	config.cfg_payload = &payload;
++
++	return mdss_mdp_pa_v2_config_kernel(ctl->mfd, &config, &copyback);
++}
++
++/*
++ * Apply a complete state.  The caller holds lut->lock and passes a
++ * tentative copy; the stored state is only replaced after this succeeds.
++ * PCC is always programmed on an explicit enable/disable transition.
++ * PA is only programmed when it is non-neutral or was previously applied,
++ * so enabling RGB-only KCAL does not needlessly replace a vendor PA setup.
++ */
++static int mdss_mdp_kcal_apply(struct kcal_lut_data *lut,
++			       struct kcal_lut_data *next,
++			       bool force_pcc, bool force_pa)
++{
++	struct mdss_mdp_ctl *ctl;
++	bool apply_pa;
++	int ret;
++
++	if (!next->enable && !force_pcc && !force_pa)
++		return 0;
++
++	ctl = mdss_mdp_kcal_find_fb0_ctl();
++	if (!ctl)
++		return -ENODEV;
++
++	apply_pa = force_pa || next->pa_applied ||
++		!mdss_mdp_kcal_pa_is_neutral(next);
++
++	if (apply_pa) {
++		ret = mdss_mdp_kcal_update_pa(ctl, next);
++		if (ret)
++			return ret;
++		next->pa_applied = next->enable;
++	}
++
++	if (force_pcc || next->enable) {
++		ret = mdss_mdp_kcal_update_pcc(ctl, next);
++		if (ret)
++			return ret;
++	}
++
++	ret = mdss_mdp_kcal_commit(ctl);
++	if (ret)
++		return ret;
++
++	/* Keep the mutex object itself untouched. */
++	lut->red = next->red;
++	lut->green = next->green;
++	lut->blue = next->blue;
++	lut->minimum = next->minimum;
++	lut->enable = next->enable;
++	lut->sat = next->sat;
++	lut->hue = next->hue;
++	lut->val = next->val;
++	lut->cont = next->cont;
++	lut->pa_applied = next->pa_applied;
++
++	return 0;
++}
++
++static ssize_t kcal_store(struct device *dev, struct device_attribute *attr,
++			  const char *buf, size_t count)
++{
++	struct kcal_lut_data *lut = dev_get_drvdata(dev);
++	struct kcal_lut_data next;
++	int red, green, blue;
++	int ret;
++
++	if (sscanf(buf, "%d %d %d", &red, &green, &blue) != 3 ||
++	    red < 0 || red > 256 || green < 0 || green > 256 ||
++	    blue < 0 || blue > 256)
++		return -EINVAL;
++
++	mutex_lock(&lut->lock);
++	next = *lut;
++	next.red = red;
++	next.green = green;
++	next.blue = blue;
++	if (next.enable) {
++		ret = mdss_mdp_kcal_apply(lut, &next, true, false);
++	} else {
++		lut->red = red;
++		lut->green = green;
++		lut->blue = blue;
++		ret = 0;
++	}
++	mutex_unlock(&lut->lock);
++
++	return ret ? ret : count;
++}
++
++static ssize_t kcal_show(struct device *dev, struct device_attribute *attr,
++			 char *buf)
++{
++	struct kcal_lut_data *lut = dev_get_drvdata(dev);
++	int red, green, blue;
++
++	mutex_lock(&lut->lock);
++	red = lut->red;
++	green = lut->green;
++	blue = lut->blue;
++	mutex_unlock(&lut->lock);
++
++	return scnprintf(buf, PAGE_SIZE, "%d %d %d\n", red, green, blue);
++}
++
++static ssize_t kcal_min_store(struct device *dev,
++			      struct device_attribute *attr,
++			      const char *buf, size_t count)
++{
++	struct kcal_lut_data *lut = dev_get_drvdata(dev);
++	struct kcal_lut_data next;
++	int minimum;
++	int ret;
++
++	if (kstrtoint(buf, 10, &minimum) || minimum < 0 || minimum > 256)
++		return -EINVAL;
++
++	mutex_lock(&lut->lock);
++	next = *lut;
++	next.minimum = minimum;
++	if (next.enable) {
++		ret = mdss_mdp_kcal_apply(lut, &next, true, false);
++	} else {
++		lut->minimum = minimum;
++		ret = 0;
++	}
++	mutex_unlock(&lut->lock);
++
++	return ret ? ret : count;
++}
++
++static ssize_t kcal_min_show(struct device *dev,
++			     struct device_attribute *attr, char *buf)
++{
++	struct kcal_lut_data *lut = dev_get_drvdata(dev);
++	int minimum;
++
++	mutex_lock(&lut->lock);
++	minimum = lut->minimum;
++	mutex_unlock(&lut->lock);
++
++	return scnprintf(buf, PAGE_SIZE, "%d\n", minimum);
++}
++
++static ssize_t kcal_enable_store(struct device *dev,
++				 struct device_attribute *attr,
++				 const char *buf, size_t count)
++{
++	struct kcal_lut_data *lut = dev_get_drvdata(dev);
++	struct kcal_lut_data next;
++	int enable;
++	int ret;
++
++	if (kstrtoint(buf, 10, &enable) || (enable != 0 && enable != 1))
++		return -EINVAL;
++
++	mutex_lock(&lut->lock);
++	next = *lut;
++	next.enable = enable;
++	/*
++	 * Idempotent writes are accepted.  Re-applying on enable also lets
++	 * the ROM restore path recover KCAL after another PP writer ran.
++	 * Writing disable before KCAL was ever enabled is a no-op, so boot
++	 * restore does not clear a vendor/Night Light PCC setup.
++	 */
++	if (enable || lut->enable)
++		ret = mdss_mdp_kcal_apply(lut, &next, true, false);
++	else
++		ret = 0;
++	mutex_unlock(&lut->lock);
++
++	return ret ? ret : count;
++}
++
++static ssize_t kcal_enable_show(struct device *dev,
++				struct device_attribute *attr, char *buf)
++{
++	struct kcal_lut_data *lut = dev_get_drvdata(dev);
++	int enable;
++
++	mutex_lock(&lut->lock);
++	enable = lut->enable;
++	mutex_unlock(&lut->lock);
++
++	return scnprintf(buf, PAGE_SIZE, "%d\n", enable);
++}
++
++static ssize_t kcal_invert_store(struct device *dev,
++				 struct device_attribute *attr,
++				 const char *buf, size_t count)
++{
++	int invert;
++
++	if (kstrtoint(buf, 10, &invert) || (invert != 0 && invert != 1))
++		return -EINVAL;
++	if (invert)
++		return -EOPNOTSUPP;
++
++	return count;
++}
++
++static ssize_t kcal_invert_show(struct device *dev,
++				struct device_attribute *attr, char *buf)
++{
++	return scnprintf(buf, PAGE_SIZE, "0\n");
++}
++
++enum kcal_pa_field {
++	KCAL_PA_SAT,
++	KCAL_PA_HUE,
++	KCAL_PA_VAL,
++	KCAL_PA_CONT,
++};
++
++static int *kcal_pa_field_ptr(struct kcal_lut_data *lut,
++			      enum kcal_pa_field field)
++{
++	switch (field) {
++	case KCAL_PA_SAT:
++		return &lut->sat;
++	case KCAL_PA_HUE:
++		return &lut->hue;
++	case KCAL_PA_VAL:
++		return &lut->val;
++	case KCAL_PA_CONT:
++	default:
++		return &lut->cont;
++	}
++}
++
++static int kcal_pa_store(struct device *dev, const char *buf,
++			 int min, int max, enum kcal_pa_field field)
++{
++	struct kcal_lut_data *lut = dev_get_drvdata(dev);
++	struct kcal_lut_data next;
++	int value;
++	int ret;
++
++	if (kstrtoint(buf, 10, &value) || value < min || value > max)
++		return -EINVAL;
++
++	mutex_lock(&lut->lock);
++	next = *lut;
++	*kcal_pa_field_ptr(&next, field) = value;
++	if (next.enable) {
++		ret = mdss_mdp_kcal_apply(lut, &next, false, true);
++	} else {
++		*kcal_pa_field_ptr(lut, field) = value;
++		ret = 0;
++	}
++	mutex_unlock(&lut->lock);
++
++	return ret;
++}
++
++static ssize_t kcal_pa_show(struct device *dev, char *buf,
++			    enum kcal_pa_field field)
++{
++	struct kcal_lut_data *lut = dev_get_drvdata(dev);
++	int value;
++
++	mutex_lock(&lut->lock);
++	value = *kcal_pa_field_ptr(lut, field);
++	mutex_unlock(&lut->lock);
++
++	return scnprintf(buf, PAGE_SIZE, "%d\n", value);
++}
++
++#define KCAL_PA_ATTR(_name, _field, _min, _max)				\
++static ssize_t kcal_##_name##_store(struct device *dev,			\
++				    struct device_attribute *attr,	\
++				    const char *buf, size_t count)	\
++{									\
++	int ret = kcal_pa_store(dev, buf, _min, _max, _field);		\
++									\
++	return ret ? ret : count;					\
++}									\
++static ssize_t kcal_##_name##_show(struct device *dev,			\
++				   struct device_attribute *attr,	\
++				   char *buf)				\
++{									\
++	return kcal_pa_show(dev, buf, _field);				\
++}
++
++KCAL_PA_ATTR(sat, KCAL_PA_SAT, 128, 383)
++KCAL_PA_ATTR(hue, KCAL_PA_HUE, 0, 1536)
++KCAL_PA_ATTR(val, KCAL_PA_VAL, 128, 383)
++KCAL_PA_ATTR(cont, KCAL_PA_CONT, 128, 383)
++
++static DEVICE_ATTR_RW(kcal);
++static DEVICE_ATTR_RW(kcal_min);
++static DEVICE_ATTR_RW(kcal_enable);
++static DEVICE_ATTR_RW(kcal_invert);
++static DEVICE_ATTR_RW(kcal_sat);
++static DEVICE_ATTR_RW(kcal_hue);
++static DEVICE_ATTR_RW(kcal_val);
++static DEVICE_ATTR_RW(kcal_cont);
++
++static struct device_attribute *kcal_attrs[] = {
++	&dev_attr_kcal,
++	&dev_attr_kcal_min,
++	&dev_attr_kcal_enable,
++	&dev_attr_kcal_invert,
++	&dev_attr_kcal_sat,
++	&dev_attr_kcal_hue,
++	&dev_attr_kcal_val,
++	&dev_attr_kcal_cont,
++};
++
++static int kcal_ctrl_probe(struct platform_device *pdev)
++{
++	struct kcal_lut_data *lut;
++	int i;
++	int ret;
++
++	lut = devm_kzalloc(&pdev->dev, sizeof(*lut), GFP_KERNEL);
++	if (!lut)
++		return -ENOMEM;
++
++	mutex_init(&lut->lock);
++	lut->enable = 0;
++	lut->red = KCAL_DEF_PCC;
++	lut->green = KCAL_DEF_PCC;
++	lut->blue = KCAL_DEF_PCC;
++	lut->minimum = KCAL_DEF_MINIMUM;
++	lut->hue = 0;
++	lut->sat = KCAL_DEF_PA;
++	lut->val = KCAL_DEF_PA;
++	lut->cont = KCAL_DEF_PA;
++	lut->pa_applied = false;
++
++	platform_set_drvdata(pdev, lut);
++
++	for (i = 0; i < ARRAY_SIZE(kcal_attrs); i++) {
++		ret = device_create_file(&pdev->dev, kcal_attrs[i]);
++		if (ret) {
++			while (--i >= 0)
++				device_remove_file(&pdev->dev, kcal_attrs[i]);
++			return ret;
++		}
++	}
++
++	return 0;
++}
++
++static int kcal_ctrl_remove(struct platform_device *pdev)
++{
++	int i;
++
++	for (i = 0; i < ARRAY_SIZE(kcal_attrs); i++)
++		device_remove_file(&pdev->dev, kcal_attrs[i]);
++
++	return 0;
++}
++
++static struct platform_driver kcal_ctrl_driver = {
++	.probe = kcal_ctrl_probe,
++	.remove = kcal_ctrl_remove,
++	.driver = {
++		.name = "kcal_ctrl",
++	},
++};
++
++static struct platform_device kcal_ctrl_device = {
++	.name = "kcal_ctrl",
++	.id = 0,
++};
++
++static int __init kcal_ctrl_init(void)
++{
++	int ret;
++
++	ret = platform_driver_register(&kcal_ctrl_driver);
++	if (ret)
++		return ret;
++
++	ret = platform_device_register(&kcal_ctrl_device);
++	if (ret) {
++		platform_driver_unregister(&kcal_ctrl_driver);
++		return ret;
++	}
++
++	pr_info("kcal_ctrl: registered, disabled by default\n");
++	return 0;
++}
++
++static void __exit kcal_ctrl_exit(void)
++{
++	platform_device_unregister(&kcal_ctrl_device);
++	platform_driver_unregister(&kcal_ctrl_driver);
++}
++
++late_initcall(kcal_ctrl_init);
++module_exit(kcal_ctrl_exit);
++
++MODULE_DESCRIPTION("MDSS MDP KCAL colour control");
++MODULE_LICENSE("GPL");
+diff --git a/drivers/video/fbdev/msm/mdss_mdp_pp.c b/drivers/video/fbdev/msm/mdss_mdp_pp.c
+index 19f7c44d6..b6c6f3e39 100644
+--- a/drivers/video/fbdev/msm/mdss_mdp_pp.c
++++ b/drivers/video/fbdev/msm/mdss_mdp_pp.c
+@@ -3481,9 +3481,9 @@ int mdss_mdp_pa_config(struct msm_fb_data_type *mfd,
+ 	return ret;
+ }
+ 
+-int mdss_mdp_pa_v2_config(struct msm_fb_data_type *mfd,
++static int mdss_mdp_pa_v2_config_internal(struct msm_fb_data_type *mfd,
+ 			struct mdp_pa_v2_cfg_data *config,
+-			u32 *copyback)
++			u32 *copyback, bool copy_from_kernel)
+ {
+ 	int ret = 0;
+ 	u32 disp_num, dspp_num = 0;
+@@ -3552,7 +3552,8 @@ int mdss_mdp_pa_v2_config(struct msm_fb_data_type *mfd,
+ 			res_cache.block = DSPP;
+ 			res_cache.mdss_pp_res = mdss_pp_res;
+ 			res_cache.pipe_res = NULL;
+-			ret = pp_pa_cache_params(config, &res_cache);
++			ret = pp_pa_cache_params(config, &res_cache,
++						 copy_from_kernel);
+ 			if (ret) {
+ 				pr_err("PA config failed version %d ret %d\n",
+ 					config->version, ret);
+@@ -3583,6 +3584,22 @@ int mdss_mdp_pa_v2_config(struct msm_fb_data_type *mfd,
+ 	return ret;
+ }
+ 
++int mdss_mdp_pa_v2_config(struct msm_fb_data_type *mfd,
++			struct mdp_pa_v2_cfg_data *config,
++			u32 *copyback)
++{
++	return mdss_mdp_pa_v2_config_internal(mfd, config, copyback, false);
++}
++
++#ifdef CONFIG_FB_MSM_MDSS_KCAL_CTRL
++int mdss_mdp_pa_v2_config_kernel(struct msm_fb_data_type *mfd,
++			struct mdp_pa_v2_cfg_data *config,
++			u32 *copyback)
++{
++	return mdss_mdp_pa_v2_config_internal(mfd, config, copyback, true);
++}
++#endif
++
+ 
+ static int pp_read_pa_v2_regs(char __iomem *addr,
+ 				struct mdp_pa_v2_data *pa_v2_config,
+@@ -3817,9 +3834,9 @@ static void pp_update_pcc_regs(char __iomem *addr,
+ 	writel_relaxed(cfg_ptr->b.rgb_1, addr + 8);
+ }
+ 
+-int mdss_mdp_pcc_config(struct msm_fb_data_type *mfd,
++static int mdss_mdp_pcc_config_internal(struct msm_fb_data_type *mfd,
+ 				struct mdp_pcc_cfg_data *config,
+-				u32 *copyback)
++				u32 *copyback, bool copy_from_kernel)
+ {
+ 	int ret = 0;
+ 	u32 disp_num, dspp_num = 0;
+@@ -3886,7 +3903,8 @@ int mdss_mdp_pcc_config(struct msm_fb_data_type *mfd,
+ 			res_cache.block = DSPP;
+ 			res_cache.mdss_pp_res = mdss_pp_res;
+ 			res_cache.pipe_res = NULL;
+-			ret = pp_pcc_cache_params(config, &res_cache);
++			ret = pp_pcc_cache_params(config, &res_cache,
++						  copy_from_kernel);
+ 			if (ret) {
+ 				pr_err("pcc config failed version %d ret %d\n",
+ 					config->version, ret);
+@@ -3905,6 +3923,22 @@ int mdss_mdp_pcc_config(struct msm_fb_data_type *mfd,
+ 	return ret;
+ }
+ 
++int mdss_mdp_pcc_config(struct msm_fb_data_type *mfd,
++				struct mdp_pcc_cfg_data *config,
++				u32 *copyback)
++{
++	return mdss_mdp_pcc_config_internal(mfd, config, copyback, false);
++}
++
++#ifdef CONFIG_FB_MSM_MDSS_KCAL_CTRL
++int mdss_mdp_pcc_config_kernel(struct msm_fb_data_type *mfd,
++				struct mdp_pcc_cfg_data *config,
++				u32 *copyback)
++{
++	return mdss_mdp_pcc_config_internal(mfd, config, copyback, true);
++}
++#endif
++
+ static void pp_read_igc_lut_cached(struct mdp_igc_lut_data *cfg)
+ {
+ 	int i;
+@@ -7370,7 +7404,7 @@ int mdss_mdp_pp_sspp_config(struct mdss_mdp_pipe *pipe)
+ 	if ((pipe->pp_cfg.config_ops & MDP_OVERLAY_PP_PA_V2_CFG) &&
+ 	    (pp_ops[PA].pp_set_config)) {
+ 		ret = pp_pa_cache_params(&pipe->pp_cfg.pa_v2_cfg_data,
+-					 &cache_res);
++					 &cache_res, false);
+ 		if (ret) {
+ 			pr_err("Failed to cache PA params on pipe %d, ret %d\n",
+ 				pipe->num, ret);
+@@ -7380,7 +7414,7 @@ int mdss_mdp_pp_sspp_config(struct mdss_mdp_pipe *pipe)
+ 	if (pipe->pp_cfg.config_ops & MDP_OVERLAY_PP_PCC_CFG
+ 	    && pp_ops[PCC].pp_set_config) {
+ 		ret = pp_pcc_cache_params(&pipe->pp_cfg.pcc_cfg_data,
+-					  &cache_res);
++					  &cache_res, false);
+ 		if (ret) {
+ 			pr_err("failed to cache the pcc params ret %d\n", ret);
+ 			goto exit_fail;
+diff --git a/drivers/video/fbdev/msm/mdss_mdp_pp_cache_config.c b/drivers/video/fbdev/msm/mdss_mdp_pp_cache_config.c
+index d1e89b7a8..1eba74774 100644
+--- a/drivers/video/fbdev/msm/mdss_mdp_pp_cache_config.c
++++ b/drivers/video/fbdev/msm/mdss_mdp_pp_cache_config.c
+@@ -636,7 +636,8 @@ static int pp_pcc_cache_params_pipe_v1_7(struct mdp_pcc_cfg_data *config,
+ }
+ 
+ static int pp_pcc_cache_params_v1_7(struct mdp_pcc_cfg_data *config,
+-				      struct mdss_pp_res_type *mdss_pp_res)
++				      struct mdss_pp_res_type *mdss_pp_res,
++				      bool copy_from_kernel)
+ {
+ 	u32 disp_num;
+ 	int ret = 0;
+@@ -659,6 +660,11 @@ static int pp_pcc_cache_params_v1_7(struct mdp_pcc_cfg_data *config,
+ 		return -EINVAL;
+ 	}
+ 
++	if (!config->cfg_payload) {
++		pr_err("PCC config payload invalid\n");
++		return -EINVAL;
++	}
++
+ 	res_cache = mdss_pp_res->pp_data_v1_7;
+ 	if (config->ops & MDP_PP_OPS_READ) {
+ 		pr_err("read op is not supported\n");
+@@ -669,8 +675,11 @@ static int pp_pcc_cache_params_v1_7(struct mdp_pcc_cfg_data *config,
+ 	v17_cache_data = &res_cache->pcc_v17_data[disp_num];
+ 	mdss_pp_res->pcc_disp_cfg[disp_num].cfg_payload =
+ 		(void *) v17_cache_data;
+-	if (copy_from_user(&v17_usr_config, config->cfg_payload,
+-			   sizeof(v17_usr_config))) {
++	if (copy_from_kernel) {
++		memcpy(&v17_usr_config, config->cfg_payload,
++		       sizeof(v17_usr_config));
++	} else if (copy_from_user(&v17_usr_config, config->cfg_payload,
++				   sizeof(v17_usr_config))) {
+ 		pr_err("failed to copy v17 pcc\n");
+ 		ret = -EFAULT;
+ 		goto pcc_config_exit;
+@@ -690,7 +699,8 @@ static int pp_pcc_cache_params_v1_7(struct mdp_pcc_cfg_data *config,
+ }
+ 
+ int pp_pcc_cache_params(struct mdp_pcc_cfg_data *config,
+-			struct mdp_pp_cache_res *res_cache)
++			struct mdp_pp_cache_res *res_cache,
++			bool copy_from_kernel)
+ {
+ 	int ret = 0;
+ 
+@@ -713,10 +723,14 @@ int pp_pcc_cache_params(struct mdp_pcc_cfg_data *config,
+ 	case mdp_pcc_v1_7:
+ 		if (res_cache->block == DSPP) {
+ 			ret = pp_pcc_cache_params_v1_7(config,
+-					res_cache->mdss_pp_res);
++					res_cache->mdss_pp_res,
++					copy_from_kernel);
+ 			if (ret)
+ 				pr_err("caching for DSPP failed for PCC ret %d\n",
+ 					ret);
++		} else if (copy_from_kernel) {
++			pr_err("kernel PCC payload only supported on DSPP\n");
++			ret = -EINVAL;
+ 		} else {
+ 			ret = pp_pcc_cache_params_pipe_v1_7(config,
+ 						res_cache->pipe_res);
+@@ -1152,7 +1166,8 @@ int pp_pgc_lut_cache_params(struct mdp_pgc_lut_data *config,
+ }
+ 
+ static int pp_pa_cache_params_v1_7(struct mdp_pa_v2_cfg_data *config,
+-				   struct mdss_pp_res_type *mdss_pp_res)
++				   struct mdss_pp_res_type *mdss_pp_res,
++				   bool copy_from_kernel)
+ {
+ 	struct mdss_pp_res_type_v1_7 *res_cache;
+ 	struct mdp_pa_data_v1_7 *pa_cache_data, pa_usr_config;
+@@ -1175,6 +1190,16 @@ static int pp_pa_cache_params_v1_7(struct mdp_pa_v2_cfg_data *config,
+ 		return -EINVAL;
+ 	}
+ 
++	if (!config->cfg_payload) {
++		pr_err("PA config payload invalid\n");
++		return -EINVAL;
++	}
++	if (copy_from_kernel &&
++	    (config->flags & MDP_PP_PA_SIX_ZONE_ENABLE)) {
++		pr_err("kernel PA payload does not support six-zone LUT\n");
++		return -EINVAL;
++	}
++
+ 	res_cache = mdss_pp_res->pp_data_v1_7;
+ 	if (config->flags & MDP_PP_OPS_READ) {
+ 		pr_err("Read op is not supported\n");
+@@ -1187,8 +1212,11 @@ static int pp_pa_cache_params_v1_7(struct mdp_pa_v2_cfg_data *config,
+ 	mdss_pp_res->pa_v2_disp_cfg[disp_num].cfg_payload =
+ 		(void *) pa_cache_data;
+ 
+-	if (copy_from_user(&pa_usr_config, config->cfg_payload,
+-			   sizeof(pa_usr_config))) {
++	if (copy_from_kernel) {
++		memcpy(&pa_usr_config, config->cfg_payload,
++		       sizeof(pa_usr_config));
++	} else if (copy_from_user(&pa_usr_config, config->cfg_payload,
++				   sizeof(pa_usr_config))) {
+ 		pr_err("Failed to copy v1_7 PA\n");
+ 		ret = -EFAULT;
+ 		goto pa_config_exit;
+@@ -1314,7 +1342,8 @@ static int pp_pa_cache_params_pipe_v1_7(struct mdp_pa_v2_cfg_data *config,
+ }
+ 
+ int pp_pa_cache_params(struct mdp_pa_v2_cfg_data *config,
+-			struct mdp_pp_cache_res *res_cache)
++			struct mdp_pp_cache_res *res_cache,
++			bool copy_from_kernel)
+ {
+ 	int ret = 0;
+ 
+@@ -1338,10 +1367,14 @@ int pp_pa_cache_params(struct mdp_pa_v2_cfg_data *config,
+ 	case mdp_pa_v1_7:
+ 		if (res_cache->block == DSPP) {
+ 			ret = pp_pa_cache_params_v1_7(config,
+-					res_cache->mdss_pp_res);
++					res_cache->mdss_pp_res,
++					copy_from_kernel);
+ 			if (ret)
+ 				pr_err("failed to cache PA params for DSPP ret %d\n",
+ 					ret);
++		} else if (copy_from_kernel) {
++			pr_err("kernel PA payload only supported on DSPP\n");
++			ret = -EINVAL;
+ 		} else {
+ 			ret = pp_pa_cache_params_pipe_v1_7(config,
+ 					res_cache->pipe_res);
+diff --git a/drivers/video/fbdev/msm/mdss_mdp_pp_cache_config.h b/drivers/video/fbdev/msm/mdss_mdp_pp_cache_config.h
+index 92094d950..4a806224d 100644
+--- a/drivers/video/fbdev/msm/mdss_mdp_pp_cache_config.h
++++ b/drivers/video/fbdev/msm/mdss_mdp_pp_cache_config.h
+@@ -6,6 +6,9 @@
+ 
+ #ifndef MDSS_MDP_CACHE_CONFIG_H
+ #define MDSS_MDP_CACHE_CONFIG_H
++
++#include <linux/types.h>
++
+ #include "mdss_mdp_pp.h"
+ 
+ struct mdp_pp_cache_res {
+@@ -24,9 +27,11 @@ int pp_dither_cache_params(struct mdp_dither_cfg_data *config,
+ int pp_gamut_cache_params(struct mdp_gamut_cfg_data *config,
+ 			  struct mdss_pp_res_type *mdss_pp_res);
+ int pp_pcc_cache_params(struct mdp_pcc_cfg_data *config,
+-			  struct mdp_pp_cache_res *res_cache);
++			  struct mdp_pp_cache_res *res_cache,
++			  bool copy_from_kernel);
+ int pp_pa_cache_params(struct mdp_pa_v2_cfg_data *config,
+-			  struct mdp_pp_cache_res *res_cache);
++			  struct mdp_pp_cache_res *res_cache,
++			  bool copy_from_kernel);
+ 
+ int pp_igc_lut_cache_params(struct mdp_igc_lut_data *config,
+ 			    struct mdp_pp_cache_res *res_cache,
