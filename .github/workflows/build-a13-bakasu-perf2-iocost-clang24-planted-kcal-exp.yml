@@ -81,7 +81,7 @@ jobs:
       - name: Nama kernel eksperimen + config performance v2 iocost + full LTO
         working-directory: kernel
         run: |
-          echo 'CONFIG_LOCALVERSION="-Archangel-A13-Perf2-iocost-C24EXP-HZ250EXP-PLANTEDEXP-KCALEXP"' > arch/arm64/configs/vendor/xiaomi/archangel.config
+          echo 'CONFIG_LOCALVERSION="-Archangel-Perf"' > arch/arm64/configs/vendor/xiaomi/archangel.config
           cp ../configs/archangel-performance.config arch/arm64/configs/vendor/xiaomi/archangel_performance.config
           cp ../configs/archangel-iocost.config arch/arm64/configs/vendor/xiaomi/archangel_iocost.config
           printf 'CONFIG_LTO_CLANG=y\n# CONFIG_THINLTO is not set\n' > arch/arm64/configs/vendor/xiaomi/archangel_clang24exp.config
