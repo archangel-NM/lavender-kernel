@@ -109,16 +109,15 @@ jobs:
           if grep -q "memblock_phys_alloc_try_nid" mm/memblock.c; then echo "GAGAL: memblock_phys_alloc_try_nid sudah ada, periksa manual"; exit 1; fi
           cat >> mm/memblock.c <<'EOF'
 
-          /* Archangel-APatch: simbol untuk KernelPatch, tidak ada di 4.19. */
-          __used phys_addr_t memblock_phys_alloc_try_nid(phys_addr_t size,
-                                                         phys_addr_t align, int nid)
+          /* Archangel-APatch: simbol untuk KernelPatch, tidak ada di 4.19.
+           * API 4.19: memblock_alloc_try_nid(size, align, nid) sudah
+           * mengembalikan phys_addr_t, jadi wrapper tinggal meneruskan. */
+          __used phys_addr_t __init_memblock
+          memblock_phys_alloc_try_nid(phys_addr_t size, phys_addr_t align,
+                                      int nid)
           {
-                  void *p = memblock_alloc_try_nid(size, align, 0,
-                                                   MEMBLOCK_ALLOC_ACCESSIBLE, nid);
-
-                  return p ? virt_to_phys(p) : 0;
+                  return memblock_alloc_try_nid(size, align, nid);
           }
-          EXPORT_SYMBOL_GPL(memblock_phys_alloc_try_nid);
           EOF
           grep -A3 "Archangel-APatch: simbol" mm/memblock.c
           M="O=out LLVM=1 LLVM_IAS=1 CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_ARM32=arm-linux-gnueabi- CROSS_COMPILE_COMPAT=arm-linux-gnueabi-"
