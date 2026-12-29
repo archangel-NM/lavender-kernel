@@ -101,6 +101,26 @@ jobs:
           # full LTO + Polly seperti rencana eksperimen.
           echo 'CFLAGS_msm_eeprom.o += -mllvm -polly=false' >> drivers/media/platform/msm/camera_v2/sensor/eeprom/Makefile
           grep CFLAGS_msm_eeprom drivers/media/platform/msm/camera_v2/sensor/eeprom/Makefile
+          # KernelPatch 0.14.0 fallback rusak di 4.19: memblock_phys_alloc_try_nid
+          # tidak ada di 4.19, patcher jatuh ke memblock_alloc_try_nid 5 argumen
+          # yang argumen ketiganya min_addr, lalu kpimg mengirim NUMA_NO_NODE (-1)
+          # sebagai min_addr sehingga alokasi gagal, start_pa=0, boot mati di logo.
+          # Tambahkan simbol yang dicari KP dengan semantik benar, Full LTO tetap.
+          if grep -q "memblock_phys_alloc_try_nid" mm/memblock.c; then echo "GAGAL: memblock_phys_alloc_try_nid sudah ada, periksa manual"; exit 1; fi
+          cat >> mm/memblock.c <<'EOF'
+
+          /* Archangel-APatch: simbol untuk KernelPatch, tidak ada di 4.19. */
+          __used phys_addr_t memblock_phys_alloc_try_nid(phys_addr_t size,
+                                                         phys_addr_t align, int nid)
+          {
+                  void *p = memblock_alloc_try_nid(size, align, 0,
+                                                   MEMBLOCK_ALLOC_ACCESSIBLE, nid);
+
+                  return p ? virt_to_phys(p) : 0;
+          }
+          EXPORT_SYMBOL_GPL(memblock_phys_alloc_try_nid);
+          EOF
+          grep -A3 "Archangel-APatch: simbol" mm/memblock.c
           M="O=out LLVM=1 LLVM_IAS=1 CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_ARM32=arm-linux-gnueabi- CROSS_COMPILE_COMPAT=arm-linux-gnueabi-"
           sudo fallocate -l 8G /swapfile2 && sudo chmod 600 /swapfile2 && sudo mkswap /swapfile2 && sudo swapon /swapfile2; make $M vendor/xiaomi/sdm660_defconfig vendor/xiaomi/lavender.config vendor/xiaomi/archangel.config vendor/xiaomi/archangel_performance.config vendor/xiaomi/archangel_iocost.config vendor/xiaomi/archangel_clang24exp.config vendor/xiaomi/archangel_damon.config vendor/xiaomi/archangel_kcal.config vendor/xiaomi/archangel_apatch.config
           if grep -q "^CONFIG_KSU=y" out/.config; then echo "GAGAL: CONFIG_KSU=y masih aktif, berhenti"; exit 1; fi
@@ -137,6 +157,9 @@ jobs:
           cp out/.config ../Archangel-APatch.config
           make $M KCFLAGS="-mllvm -polly -mllvm -polly-vectorizer=stripmine" -j$(nproc) Image.gz-dtb
           strings out/arch/arm64/boot/Image | grep -m1 "Linux version" || true
+          grep -w "memblock_phys_alloc_try_nid" out/System.map || { echo "GAGAL: simbol memblock_phys_alloc_try_nid hilang dari System.map, KernelPatch akan fallback rusak"; exit 1; }
+          echo "OK: memblock_phys_alloc_try_nid ada di System.map"
+          grep -E " memblock_(phys_alloc_try_nid|alloc_try_nid|phys_free|mark_nomap|reserve)$" out/System.map || true
 
       - name: Bungkus AnyKernel3
         run: |
