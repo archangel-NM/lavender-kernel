@@ -1,88 +1,113 @@
 # Archangel kernel — lavender
 
-Kernel Redmi Note 7 (lavender, SDM660, 4.19) untuk Android 13,
-basis SouthWest-NG 0.25.1 + BakaSU, dikemas AnyKernel3.
-Build dijalankan manual lewat GitHub Actions (`workflow_dispatch`).
+Kernel Redmi Note 7 (lavender, SDM660, 4.19) untuk Android 13, basis SouthWest-NG 0.25.1 + BakaSU, dikemas AnyKernel3. Build dijalankan manual lewat GitHub Actions (`workflow_dispatch`).
 
-## Varian
+## Varian terkini: Archangel Perf
+
+- Versi kernel: `4.19.325-Archangel-Perf`
+- Perangkat: **hanya Redmi Note 7 (lavender)**
+- ROM: **hanya ArrowOS 13.1**
+- Root: **BakaSU sudah termasuk** di dalam kernel
+- Paket install: zip kernel AnyKernel3, di-flash lewat recovery
+
+> **Peringatan:** Jangan flash kernel ini di perangkat atau ROM lain. Selalu **backup partisi boot** sebelum flash, dan simpan backup itu di tempat yang bisa diakses dari recovery. Flash kernel selalu berisiko bootloop; risiko ditanggung sendiri.
+
+## Changelog
+
+Perubahan dibangun bertahap dari varian performance sebelumnya sampai menjadi Archangel Perf:
+
+| Tahap | Perubahan |
+| --- | --- |
+| Perf1 | ZRAM dedup diaktifkan; TCP BBR + qdisc `fq` sebagai default. |
+| Perf2-iocost | `blk-iocost` diaktifkan; I/O scheduler `mq-deadline`. |
+| C24EXP | Toolchain Neutron Clang 24; Full LTO; optimasi Polly. |
+| DAMONEXP | Backport `DAMON_RECLAIM`. |
+| HZ250EXP | Timer frequency dinaikkan ke HZ 250. |
+| PLANTEDEXP | DAMON dan MGLRU `min_ttl` 1000 ditanam (baked-in) sebagai bawaan kernel. |
+| Archangel Perf | KCAL ditambahkan; menjadi varian terkini `4.19.325-Archangel-Perf`. |
+
+## Fitur tertanam (baked-in)
+
+Fitur berikut tertanam sebagai bawaan Archangel Perf, tanpa perlu modul atau script tambahan:
+
+- Root BakaSU termasuk di dalam kernel.
+- ZRAM dedup.
+- TCP congestion control BBR dengan qdisc `fq`.
+- `blk-iocost` dan I/O scheduler `mq-deadline`.
+- DAMON dengan `DAMON_RECLAIM` (backport), ditanam sebagai bawaan.
+- MGLRU dengan `min_ttl` 1000, ditanam sebagai bawaan.
+- Timer frequency HZ 250.
+- KCAL untuk penyesuaian warna layar.
+- Dibangun dengan Neutron Clang 24, Full LTO, dan Polly.
+
+## Cara install lewat recovery
+
+1. Pastikan perangkat adalah Redmi Note 7 (lavender) dan ROM yang terpasang ArrowOS 13.1.
+2. **Backup partisi boot** di recovery sebelum melakukan apa pun.
+3. Salin zip kernel Archangel Perf ke penyimpanan perangkat.
+4. Boot ke recovery, lalu flash zip kernel Archangel Perf.
+5. Reboot ke sistem.
+6. Verifikasi versi kernel dan fitur seperti di bawah.
+
+## Verifikasi di perangkat
+
+Jalankan di terminal (sebagai root bila perlu) setelah boot:
+
+```sh
+uname -r
+# diharapkan: 4.19.325-Archangel-Perf
+
+cat /proc/version
+# memeriksa toolchain yang dipakai membangun kernel (Neutron Clang 24)
+
+zcat /proc/config.gz | grep -E 'CONFIG_HZ=|CONFIG_DAMON|CONFIG_LRU_GEN|CONFIG_TCP_CONG_BBR|CONFIG_NET_SCH_FQ|CONFIG_ZRAM'
+# HZ 250, DAMON/DAMON_RECLAIM, MGLRU, BBR, fq, dan ZRAM aktif
+
+cat /proc/sys/net/ipv4/tcp_congestion_control
+# diharapkan: bbr
+
+cat /proc/sys/net/core/default_qdisc
+# diharapkan: fq
+
+cat /sys/kernel/mm/lru_gen/min_ttl_ms
+# diharapkan: 1000
+
+cat /sys/block/zram0/comp_algorithm
+cat /sys/block/zram0/mm_stat
+# ZRAM aktif; kolom dedup pada mm_stat menunjukkan deduplikasi berjalan
+
+cat /sys/block/mmcblk0/queue/scheduler
+# mq-deadline terpilih (ditandai kurung siku)
+```
+
+Untuk KCAL, periksa node KCAL di `/sys` (misalnya di bawah platform `kcal_ctrl`) dan pastikan nilai RGB bisa dibaca/diubah lewat aplikasi pengatur kernel yang mendukung KCAL. Untuk BakaSU, buka aplikasi manajer BakaSU dan pastikan status root terdeteksi aktif.
+
+## Rollback
+
+Bila terjadi bootloop atau masalah lain:
+
+1. Boot ke recovery.
+2. Restore backup partisi boot yang dibuat sebelum flash, **atau** flash kembali zip kernel varian stabil sebelumnya.
+3. Reboot ke sistem dan pastikan perangkat boot normal.
+
+## Varian sebelumnya
 
 | Varian | Workflow | Artifact |
 | --- | --- | --- |
 | Stabil | `build-a13-bakasu.yml` | `Archangel-lavender-a13-bakasu.zip` |
 | Performance v1 | `build-a13-bakasu-performance.yml` | `Archangel-lavender-a13-bakasu-performance-v1.zip` |
 
-Varian stabil tidak diubah oleh varian performance. Keduanya memakai
-source, patch BakaSU, toolchain, dan AnyKernel3 yang sama persis;
-performance v1 hanya menambah satu config fragment
-(`configs/archangel-performance.config`) dan nama versi berbeda
-(`-Archangel-A13-Perf1`).
+Varian stabil tidak diubah oleh varian performance. Keduanya memakai source, patch BakaSU, toolchain, dan AnyKernel3 yang sama persis; performance v1 hanya menambah satu config fragment (`configs/archangel-performance.config`) dan nama versi berbeda (`-Archangel-A13-Perf1`).
 
-## Performance v1
+### Performance v1
 
-Target: respons UI dan multitasking harian di RAM 4 GB
-(ArrowOS 13 EXT vanilla + NikGapps Core). Sengaja kecil dan terukur —
-tanpa overclock, tanpa boost CPU/GPU tambahan, tanpa mengubah batas
-thermal, dan `HZ` tetap 100. Tuning powerhint/post-boot ROM itu sudah
-agresif; yang kurang hanya dua hal ini:
+Targetnya bukan menaikkan clock atau voltase, melainkan mengurangi kerja dan stall yang tidak perlu pada beban campuran: multitasking, scroll, membuka aplikasi, dan tekanan memori. Setiap perubahan harus bisa diverifikasi di perangkat dan bisa di-rollback dengan flash varian stabil.
 
-1. **`CONFIG_ZRAM_DEDUP=y`** — ArrowOS sudah menulis `1` ke
-   `/sys/block/zram0/use_dedup` sebelum `swapon_all`, tapi node itu
-   hanya ada kalau dedup dikompilasi ke kernel. Tanpa config ini
-   tulisan init gagal diam-diam dan deduplikasi ZRAM tidak pernah
-   jalan. Ukuran ZRAM (50% RAM) dan kompresor lz4 diatur ROM,
-   jadi tidak diubah.
-2. **TCP BBR + FQ** — `CONFIG_TCP_CONG_BBR=y` sebagai default
-   congestion control (CUBIC tetap ada sebagai fallback), plus
-   `CONFIG_NET_SCH_FQ=y` dijadikan default qdisc
-   (`CONFIG_DEFAULT_FQ=y`) supaya pacing BBR benar-benar diterapkan,
-   bukan hanya tersedia.
+| Perubahan | Alasan | Verifikasi |
+| --- | --- | --- |
+| ZRAM dedup | Menghemat RAM pada halaman identik di ZRAM; mengurangi tekanan memori dan reclaim. | `CONFIG_ZRAM_DEDUP=y`; `/sys/block/zram0/mm_stat` menampilkan kolom dedup. |
+| BBR + fq | Throughput dan latensi jaringan lebih baik di link yang lossy; fq adalah pasangan qdisc yang dianjurkan untuk BBR. | `tcp_congestion_control=bbr`; `default_qdisc=fq`. |
 
-Workflow memverifikasi semua simbol itu benar-benar masuk `.config`
-final sebelum compile, dan `.config` final ikut di-upload sebagai
-artifact supaya bisa diaudit.
+Tidak diubah: governor, frekuensi/voltase CPU-GPU, thermal, scheduler CPU, I/O scheduler, dan swappiness. Pengujian A/B memakai ROM, aplikasi, dan skenario yang sama antara stabil dan performance v1.
 
-## Verifikasi di perangkat
-
-Setelah flash dan boot selesai:
-
-```sh
-uname -r
-# ...-Archangel-A13-Perf1
-
-cat /sys/block/zram0/use_dedup
-# 1
-
-cat /sys/block/zram0/comp_algorithm
-# ... [lz4] ...
-
-cat /proc/sys/net/ipv4/tcp_congestion_control
-# bbr
-
-cat /proc/sys/net/core/default_qdisc
-# fq
-
-zcat /proc/config.gz | grep -E 'ZRAM_DEDUP|TCP_CONG_BBR|DEFAULT_TCP_CONG|NET_SCH_FQ|DEFAULT_NET_SCH'
-```
-
-Catatan: Android/netd bisa saja menimpa qdisc pada interface tertentu
-(mis. Wi-Fi). Kalau `default_qdisc` menunjukkan `fq` tapi qdisc aktif
-di `wlan0` berbeda, itu keputusan framework, bukan kegagalan kernel.
-
-## Evaluasi A/B
-
-Bandingkan dengan kernel stabil pada pemakaian yang sama, bukan
-benchmark sesaat:
-
-- Seberapa sering aplikasi reload saat pindah-pindah aplikasi harian
-  (chat, browser, sosmed, kamera).
-- `cat /sys/block/zram0/mm_stat` setelah beberapa jam: kolom
-  dup/meta menunjukkan berapa RAM yang dihemat dedup vs metadata-nya.
-- Suhu dan baterai pada pola pakai yang sama. Dedup menukar CPU
-  dengan RAM; kalau HP terasa lebih panas tanpa reload berkurang,
-  varian ini tidak layak dipertahankan.
-- Scrolling/jank: seharusnya tidak berubah banyak, karena tidak ada
-  perubahan scheduler/frekuensi. Kalau berubah drastis, itu sinyal
-  ada variabel lain (thermal, dexopt latar, update Play Services).
-
-Rollback: flash ulang zip varian stabil, atau restore backup boot
-image dari recovery. Selalu backup `boot` sebelum flash kernel baru.
+Rollback performance v1: flash kembali zip varian stabil atau restore backup partisi boot. Selalu backup boot sebelum flash kernel apa pun.
