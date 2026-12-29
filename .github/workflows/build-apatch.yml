@@ -100,28 +100,30 @@ jobs:
           grep CFLAGS_msm_eeprom drivers/media/platform/msm/camera_v2/sensor/eeprom/Makefile
           M="O=out LLVM=1 LLVM_IAS=1 CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_ARM32=arm-linux-gnueabi- CROSS_COMPILE_COMPAT=arm-linux-gnueabi-"
           sudo fallocate -l 8G /swapfile2 && sudo chmod 600 /swapfile2 && sudo mkswap /swapfile2 && sudo swapon /swapfile2; make $M vendor/xiaomi/sdm660_defconfig vendor/xiaomi/lavender.config vendor/xiaomi/archangel.config vendor/xiaomi/archangel_performance.config vendor/xiaomi/archangel_iocost.config vendor/xiaomi/archangel_clang24exp.config vendor/xiaomi/archangel_damon.config vendor/xiaomi/archangel_kcal.config vendor/xiaomi/archangel_apatch.config
-          if grep -q "^CONFIG_KSU=y" out/.config; then echo "KSU masih aktif, berhenti"; exit 1; fi
-          grep -q "^CONFIG_KALLSYMS=y" out/.config
-          grep -q "^CONFIG_KALLSYMS_ALL=y" out/.config
-          grep -q "^CONFIG_ZRAM_DEDUP=y" out/.config
-          grep -q "^CONFIG_CRYPTO_LZ4=y" out/.config
-          grep -q "^CONFIG_TCP_CONG_BBR=y" out/.config
-          grep -q "^CONFIG_TCP_CONG_CUBIC=y" out/.config
-          grep -q '^CONFIG_DEFAULT_TCP_CONG="bbr"' out/.config
-          grep -q "^CONFIG_NET_SCH_FQ=y" out/.config
-          grep -q '^CONFIG_DEFAULT_NET_SCH="fq"' out/.config
-          grep -q "^CONFIG_HZ=250" out/.config
-          grep -q "^CONFIG_BLK_CGROUP_IOCOST=y" out/.config
-          grep -q "^CONFIG_BLK_RQ_ALLOC_TIME=y" out/.config
-          grep -q "^CONFIG_BLK_CGROUP=y" out/.config
-          grep -q "^CONFIG_LTO_CLANG=y" out/.config
-          grep -q "^# CONFIG_THINLTO is not set" out/.config
-          grep -q "^CONFIG_DAMON=y" out/.config; grep -q "^CONFIG_HZ=250" out/.config
-          grep -q "^CONFIG_DAMON_PADDR=y" out/.config
-          grep -q "^CONFIG_DAMON_RECLAIM=y" out/.config
-          grep -q "^CONFIG_IDLE_PAGE_TRACKING=y" out/.config
-          grep -q "^CONFIG_FB_MSM_MDSS=y" out/.config
-          grep -q "^CONFIG_FB_MSM_MDSS_KCAL_CTRL=y" out/.config
+          if grep -q "^CONFIG_KSU=y" out/.config; then echo "GAGAL: CONFIG_KSU=y masih aktif, berhenti"; exit 1; fi
+          cek() { grep -q "$1" out/.config || { echo "GAGAL: $2 tidak ada di .config (pola: $1)"; grep -E "^#? ?$2[= ]" out/.config || echo "  $2 tidak muncul sama sekali, dependensi belum terpenuhi"; exit 1; }; echo "OK: $2"; }
+          cek "^CONFIG_DEBUG_KERNEL=y" CONFIG_DEBUG_KERNEL
+          cek "^CONFIG_KALLSYMS=y" CONFIG_KALLSYMS
+          cek "^CONFIG_KALLSYMS_ALL=y" CONFIG_KALLSYMS_ALL
+          cek "^CONFIG_ZRAM_DEDUP=y" CONFIG_ZRAM_DEDUP
+          cek "^CONFIG_CRYPTO_LZ4=y" CONFIG_CRYPTO_LZ4
+          cek "^CONFIG_TCP_CONG_BBR=y" CONFIG_TCP_CONG_BBR
+          cek "^CONFIG_TCP_CONG_CUBIC=y" CONFIG_TCP_CONG_CUBIC
+          cek '^CONFIG_DEFAULT_TCP_CONG="bbr"' CONFIG_DEFAULT_TCP_CONG
+          cek "^CONFIG_NET_SCH_FQ=y" CONFIG_NET_SCH_FQ
+          cek '^CONFIG_DEFAULT_NET_SCH="fq"' CONFIG_DEFAULT_NET_SCH
+          cek "^CONFIG_HZ=250" CONFIG_HZ
+          cek "^CONFIG_BLK_CGROUP_IOCOST=y" CONFIG_BLK_CGROUP_IOCOST
+          cek "^CONFIG_BLK_RQ_ALLOC_TIME=y" CONFIG_BLK_RQ_ALLOC_TIME
+          cek "^CONFIG_BLK_CGROUP=y" CONFIG_BLK_CGROUP
+          cek "^CONFIG_LTO_CLANG=y" CONFIG_LTO_CLANG
+          cek "^# CONFIG_THINLTO is not set" CONFIG_THINLTO
+          cek "^CONFIG_DAMON=y" CONFIG_DAMON
+          cek "^CONFIG_DAMON_PADDR=y" CONFIG_DAMON_PADDR
+          cek "^CONFIG_DAMON_RECLAIM=y" CONFIG_DAMON_RECLAIM
+          cek "^CONFIG_IDLE_PAGE_TRACKING=y" CONFIG_IDLE_PAGE_TRACKING
+          cek "^CONFIG_FB_MSM_MDSS=y" CONFIG_FB_MSM_MDSS
+          cek "^CONFIG_FB_MSM_MDSS_KCAL_CTRL=y" CONFIG_FB_MSM_MDSS_KCAL_CTRL
           grep -E '^(CONFIG_KALLSYMS_ALL|CONFIG_ZRAM_DEDUP|CONFIG_TCP_CONG_BBR|CONFIG_DEFAULT_TCP_CONG|CONFIG_HZ|CONFIG_BLK_CGROUP_IOCOST|CONFIG_LTO_CLANG|CONFIG_THINLTO)=' out/.config
           grep -E '^# CONFIG_THINLTO is not set' out/.config
           cp out/.config ../Archangel-APatch.config
