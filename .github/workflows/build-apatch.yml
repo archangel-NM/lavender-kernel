@@ -9,6 +9,9 @@ on: workflow_dispatch
 #     config fragment) so the boot image can be patched by APatch
 #   - KALLSYMS_ALL enabled via configs/archangel-apatch.config for full
 #     KernelPatch symbol support
+#   - CFI_CLANG disabled in the same fragment: kpimg 0.14.0 cannot
+#     bypass 4.19 CFI enforcing and panics at the Redmi logo
+#     (bootloop 2026-12-30, single-variable test)
 # Distinct localversion and artifact name; daily kernel untouched.
 
 jobs:
@@ -105,6 +108,9 @@ jobs:
           cek "^CONFIG_DEBUG_KERNEL=y" CONFIG_DEBUG_KERNEL
           cek "^CONFIG_KALLSYMS=y" CONFIG_KALLSYMS
           cek "^CONFIG_KALLSYMS_ALL=y" CONFIG_KALLSYMS_ALL
+          if grep -q "^CONFIG_CFI_CLANG=y" out/.config; then echo "GAGAL: CONFIG_CFI_CLANG masih aktif, KernelPatch akan panic CFI"; exit 1; fi
+          cek "^# CONFIG_CFI_CLANG is not set" CONFIG_CFI_CLANG
+          cek "^CONFIG_SHADOW_CALL_STACK=y" CONFIG_SHADOW_CALL_STACK
           cek "^CONFIG_ZRAM_DEDUP=y" CONFIG_ZRAM_DEDUP
           cek "^CONFIG_CRYPTO_LZ4=y" CONFIG_CRYPTO_LZ4
           cek "^CONFIG_TCP_CONG_BBR=y" CONFIG_TCP_CONG_BBR
@@ -126,6 +132,7 @@ jobs:
           cek "^CONFIG_FB_MSM_MDSS_KCAL_CTRL=y" CONFIG_FB_MSM_MDSS_KCAL_CTRL
           grep -E '^(CONFIG_KALLSYMS_ALL|CONFIG_ZRAM_DEDUP|CONFIG_TCP_CONG_BBR|CONFIG_DEFAULT_TCP_CONG|CONFIG_HZ|CONFIG_BLK_CGROUP_IOCOST|CONFIG_LTO_CLANG|CONFIG_THINLTO)=' out/.config
           grep -E '^# CONFIG_THINLTO is not set' out/.config
+          grep -E '^# CONFIG_CFI_CLANG is not set' out/.config
           cp out/.config ../Archangel-APatch.config
           make $M KCFLAGS="-mllvm -polly -mllvm -polly-vectorizer=stripmine" -j$(nproc) Image.gz-dtb
           strings out/arch/arm64/boot/Image | grep -m1 "Linux version" || true
