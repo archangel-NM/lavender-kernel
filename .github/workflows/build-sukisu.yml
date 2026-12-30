@@ -93,6 +93,19 @@ jobs:
           # sama sekali, jadi include-nya di-guard per versi kernel.
           sed -i 's|#include <linux/static_call.h>|#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0)\n#include <linux/static_call.h>\n#endif|' KernelSU/kernel/kernel_includes.h
           grep -B1 -A2 'static_call' KernelSU/kernel/kernel_includes.h
+          # Makefile driver menambah -DKSU_NO_PREINIT saat usr/include
+          # belum ada, lalu preinit/common/preinit.h mendefinisikannya
+          # lagi karena KSU_CAN_USE_JUMP_LABEL tidak pernah didefinisikan.
+          # Guard supaya tidak macro redefined di 4.19.
+          sed -i 's|#if !defined(CONFIG_ARM64) \|\| !defined(KSU_CAN_USE_JUMP_LABEL)|#if (!defined(CONFIG_ARM64) \|\| !defined(KSU_CAN_USE_JUMP_LABEL)) \&\& !defined(KSU_NO_PREINIT)|' KernelSU/kernel/preinit/common/preinit.h
+          grep -A2 'KSU_CAN_USE_JUMP_LABEL' KernelSU/kernel/preinit/common/preinit.h
+          # KPM tetap mati dan hanya didukung 5.10+ menurut komentar
+          # kernel_compat.h sendiri, tetapi ambang KSU_CAN_USE_KPM masih
+          # 4.4 sehingga kpm.c ikut dikompilasi di 4.19 dan access_ok
+          # 2-argumennya bentrok dengan access_ok 3-argumen 4.19.
+          # Samakan ambangnya ke 5.10: KPM benar-benar keluar di 4.19.
+          sed -i 's|#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 4, 0)|#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0)|' KernelSU/kernel/kernel_compat.h
+          grep -B1 -A2 'KSU_CAN_USE_KPM' KernelSU/kernel/kernel_compat.h
           ln -s ../KernelSU/kernel drivers/kernelsu
           grep -q kernelsu drivers/Makefile || printf '\nobj-$(CONFIG_KSU) += kernelsu/\n' >> drivers/Makefile
           grep -q 'drivers/kernelsu/Kconfig' drivers/Kconfig || sed -i '/endmenu/i\source "drivers/kernelsu/Kconfig"' drivers/Kconfig
