@@ -94,7 +94,7 @@ jobs:
           sed -i 's/^KSU_VERSION     :=.*/KSU_VERSION     := 35000/' KernelSU/kernel/Makefile
           sed -i 's/^VERSION_TAG     :=.*/VERSION_TAG     := 3.0.0/' KernelSU/kernel/Makefile
           grep -E '^(KSU_VERSION|VERSION_TAG) ' KernelSU/kernel/Makefile
-          grep -q "KERNEL_SU_UAPI_VERSION 6" KernelSU/kernel/include/uapi/supercall.h
+          grep -q "DECLARE(__u32, KERNEL_SU_UAPI_VERSION, 6)" KernelSU/kernel/include/uapi/supercall.h
 
       - name: Nama kernel eksperimen + config performance v2 iocost + full LTO
         working-directory: kernel
