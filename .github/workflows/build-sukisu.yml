@@ -104,7 +104,7 @@ jobs:
           cp ../configs/archangel-iocost.config arch/arm64/configs/vendor/xiaomi/archangel_iocost.config
           printf 'CONFIG_LTO_CLANG=y\n# CONFIG_THINLTO is not set\n' > arch/arm64/configs/vendor/xiaomi/archangel_clang24exp.config
           cat ../configs/archangel-damon.config ../configs/archangel-hz250.config > arch/arm64/configs/vendor/xiaomi/archangel_damon.config
-          cp ../configs/archangel-kcal.config arch/arm64/configs/vendor/xiaomi/archangel_kcal.config vendor/xiaomi/archangel_sukisu.config
+          cp ../configs/archangel-kcal.config arch/arm64/configs/vendor/xiaomi/archangel_kcal.config
           cp ../configs/archangel-sukisu.config arch/arm64/configs/vendor/xiaomi/archangel_sukisu.config
           rm -f localversion-cip localversion-st
 
