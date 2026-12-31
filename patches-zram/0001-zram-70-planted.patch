@@ -1,0 +1,40 @@
+diff --git a/drivers/block/zram/zram_drv.c b/drivers/block/zram/zram_drv.c
+index b0d786241..83b5ff0e0 100644
+--- a/drivers/block/zram/zram_drv.c
++++ b/drivers/block/zram/zram_drv.c
+@@ -24,6 +24,7 @@
+ #include <linux/device.h>
+ #include <linux/genhd.h>
+ #include <linux/highmem.h>
++#include <linux/mm.h>
+ #include <linux/slab.h>
+ #include <linux/backing-dev.h>
+ #include <linux/string.h>
+@@ -1791,6 +1792,27 @@ static ssize_t disksize_store(struct device *dev,
+ 	}
+ 
+ 	disksize = PAGE_ALIGN(disksize);
++	/*
++	 * Archangel: ZRAM 70 persen ditanam di kernel.
++	 * Trial fstab vendor zramsize 70 persen terbukti di lavender
++	 * (SwapTotal 2613872 KiB, writeback 21,5 MiB/jam, reload
++	 * berkurang). Init tetap membaca fstab asli 50 persen, jadi
++	 * permintaan disksize di bawah 70 persen RAM dinaikkan ke
++	 * 70 persen di sini. Permintaan 70 persen atau lebih besar
++	 * dibiarkan apa adanya, jadi tidak dobel kalau fstab masih
++	 * 70 persen. Konsekuensi: zram tidak bisa dikecilkan manual
++	 * di bawah 70 persen selama kernel ini dipakai.
++	 */
++	{
++		u64 archangel_zram70 =
++			(u64)totalram_pages() * 70 / 100 << PAGE_SHIFT;
++
++		if (disksize < archangel_zram70) {
++			pr_info("Archangel ZRAM70: disksize %llu -> %llu\n",
++				disksize, archangel_zram70);
++			disksize = archangel_zram70;
++		}
++	}
+ 	if (!zram_meta_alloc(zram, disksize)) {
+ 		err = -ENOMEM;
+ 		goto out_unlock;
